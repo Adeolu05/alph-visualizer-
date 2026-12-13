@@ -42,7 +42,7 @@ for (const file of ['index.html', 'map.html']) for (const width of [1440, 390]) 
       await page.route('https://backend.mainnet.alephium.org/transactions/*', route => route.fulfill({ json: { hash: userTx.unsigned.txId, type: 'Pending' } }));
       await page.clock.install();
       let mempool = [userTx], mempoolRequests = 0;
-      await page.route('https://lb-fullnode-alephium.notrustverify.ch/mempool/transactions', route => {
+      await page.route('**/mempool/transactions', route => {
         mempoolRequests++;
         return route.fulfill({ json: mempool.length ? [{ fromGroup: 1, toGroup: 2, transactions: mempool }] : [] });
       });
@@ -142,7 +142,7 @@ for (const file of ['index.html', 'map.html', 'yard.html']) {
       await page.clock.install();
       await page.route('https://api.coingecko.com/**', route => route.abort());
       let mempool = [userTx], checks = 0;
-      await page.route('https://lb-fullnode-alephium.notrustverify.ch/mempool/transactions', route => route.fulfill({
+      await page.route('**/mempool/transactions', route => route.fulfill({
         json: [{ fromGroup: 1, toGroup: 2, transactions: mempool }],
       }));
       await page.route('https://backend.mainnet.alephium.org/transactions/*', route => {
@@ -181,7 +181,7 @@ test('station minute sweep clears a visible animation orphan using the reported 
     const mined = JSON.parse(await fs.readFile(path.join(__dirname, 'fixtures/mined-transaction.json'), 'utf8'));
     await page.clock.install();
     await page.route('https://api.coingecko.com/**', route => route.abort());
-    await page.route('https://lb-fullnode-alephium.notrustverify.ch/mempool/transactions', route => route.fulfill({ json: [] }));
+    await page.route('**/mempool/transactions', route => route.fulfill({ json: [] }));
     let checks = 0, socket;
     await page.route(`https://backend.mainnet.alephium.org/transactions/${mined.hash}`, route => { checks++; return route.fulfill({ json: mined }); });
     await page.routeWebSocket('**/events', ws => {

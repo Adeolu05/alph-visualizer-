@@ -1,7 +1,18 @@
 // Shared by both views; classic scripts also work when opened directly from disk.
+// Public mainnet full nodes, tried in order: each reconnect moves to the next
+// one, so one node going down does not stop the station. The event stream is
+// the node's /events WebSocket, on the same host unless a node says otherwise.
+const LIVE_FEED_NODES = [
+  liveFeedNode('https://fullnode4.alephium.notrustverify.ch'),
+  liveFeedNode('https://lb-fullnode-alephium.notrustverify.ch', 'wss://ws.fullnode.alephium.notrustverify.ch/events'),
+];
+
+function liveFeedNode(rest, events = rest.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:') + '/events') {
+  return { rest, events, mempool: rest + '/mempool/transactions', host: rest.replace(/^https?:\/\//, '') };
+}
+
 function startLiveFeed({ onBlock, onTransaction, onState, onHealth = () => {}, onConfirmed = () => {}, onCheck = () => {}, getWaitingTransactions = () => [] }) {
-  const url = 'wss://ws.fullnode.alephium.notrustverify.ch/events';
-  const mempoolUrl = 'https://lb-fullnode-alephium.notrustverify.ch/mempool/transactions';
+  let nodeIndex = 0, node = LIVE_FEED_NODES[0];
   const seen = new Set();
   const pendingTransactions = new Map();
   const minedTransactions = new Set();
@@ -125,7 +136,7 @@ function startLiveFeed({ onBlock, onTransaction, onState, onHealth = () => {}, o
   function reportHealth() {
     const now = Date.now();
     while (samples.length && samples[0].at <= now - 60000) samples.shift();
-    onHealth({ mode: state, transport, blockFeed, txFeed, reconnects, lastBlockAt, lastTxAt, lastError,
+    onHealth({ mode: state, node: node.host, transport, blockFeed, txFeed, reconnects, lastBlockAt, lastTxAt, lastError,
       mempoolFeed, lastMempoolAt, mempoolCount, mempoolError, confirmationError, recoveredTransactions,
       blocks: samples.length, transactions: samples.reduce((sum, sample) => sum + sample.transactions, 0),
       failedTransactions: samples.reduce((sum, sample) => sum + sample.failed, 0) });
@@ -172,7 +183,7 @@ function startLiveFeed({ onBlock, onTransaction, onState, onHealth = () => {}, o
     mempoolRequest = controller;
     mempoolTimeout = setTimeout(() => controller.abort(), 8000);
     try {
-      const response = await fetch(mempoolUrl, { cache: 'no-store', signal: controller.signal });
+      const response = await fetch(node.mempool, { cache: 'no-store', signal: controller.signal });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const snapshot = await response.json();
       if (stopped || epoch !== mempoolEpoch) return;
@@ -233,6 +244,8 @@ function startLiveFeed({ onBlock, onTransaction, onState, onHealth = () => {}, o
     if (blockFeed !== 'error') blockFeed = 'disconnected';
     if (txFeed !== 'error') txFeed = 'disconnected';
     reconnects++;
+    // Try the next node; a dead upstream on one host should not stall the feed.
+    nodeIndex = (nodeIndex + 1) % LIVE_FEED_NODES.length;
     clearTimeout(retryTimer);
     if (state !== 'demo') setState('retry');
     if (!demoTimer) demoTimer = setTimeout(() => { demoTimer = null; setState('demo'); }, 15000);
@@ -250,8 +263,9 @@ function startLiveFeed({ onBlock, onTransaction, onState, onHealth = () => {}, o
   function connect() {
     if (stopped) return;
     transport = 'connecting'; blockFeed = txFeed = 'pending';
+    node = LIVE_FEED_NODES[nodeIndex];
     reportHealth();
-    try { socket = new WebSocket(url); } catch { retry(); return; }
+    try { socket = new WebSocket(node.events); } catch { retry(); return; }
     armWatchdog(10000);
     socket.onopen = () => {
       transport = 'connected';
@@ -391,6 +405,7 @@ function renderNetworkHealth(health) {
   if (recovery) recovery.textContent = health.mode === 'demo' ? 'Off in demo'
     : health.confirmationError || 'Automatic explorer checks';
   set('healthConnection', health.mode === 'demo' ? 'demo · ' + health.transport : health.transport);
+  if (health.node) document.getElementById('healthConnection').title = 'Full node: ' + health.node;
   set('healthBlocks', health.blocks || 0);
   set('healthTx', health.transactions || 0);
   set('healthFailedTx', health.failedTransactions || 0);

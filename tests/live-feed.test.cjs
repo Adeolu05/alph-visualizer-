@@ -30,7 +30,7 @@ function harness(search = '') {
     } },
     async fetch(url, options) {
       requests.push(url); fetches.push({ url, options });
-      if (url === mempoolUrl) return fetchMempool(options);
+      if (isMempool(url)) return fetchMempool(options);
       if (url.startsWith('https://backend.mainnet.alephium.org/transactions/')) return fetchExplorer(url, options);
       throw new Error('Explorer unavailable');
     },
@@ -81,7 +81,7 @@ function pendingTx(n = 11) {
 }
 const txNotification = tx => ({ method: 'subscription', params: { type: 'Tx', result: tx } });
 const notification = b => ({ method: 'subscription', params: { type: 'Block', result: { block: b } } });
-const mempoolUrl = 'https://lb-fullnode-alephium.notrustverify.ch/mempool/transactions';
+const isMempool = url => url.endsWith('/mempool/transactions');
 const snapshot = (tx = pendingTx(), fromGroup = 1, toGroup = 2) => [{ fromGroup, toGroup, transactions: [tx] }];
 const response = data => ({ ok: true, json: async () => data });
 function start(h) {
@@ -147,18 +147,18 @@ test('disconnect and pagehide abort polls; reconnect and bfcache restoration fet
   resolve(response(snapshot())); await h.tick(0);
   assert.equal(h.run('txs.length'), 0, 'responses from an old connection are ignored');
   await h.tick(1500);
-  assert.equal(h.requests.filter(url => url === mempoolUrl).length, 1, 'no polling while disconnected');
+  assert.equal(h.requests.filter(isMempool).length, 1, 'no polling while disconnected');
   h.setMempool(async () => response(snapshot()));
   h.sockets.at(-1).open(); await h.tick(0);
-  assert.equal(h.requests.filter(url => url === mempoolUrl).length, 2);
+  assert.equal(h.requests.filter(isMempool).length, 2);
   assert.equal(h.run('txs.length'), 1);
   h.listeners.pagehide[0](); await h.tick(3000);
-  assert.equal(h.requests.filter(url => url === mempoolUrl).length, 2);
+  assert.equal(h.requests.filter(isMempool).length, 2);
   h.listeners.pageshow[0]({ persisted: true });
   h.sockets.at(-1).open(); await h.tick(0);
-  assert.equal(h.requests.filter(url => url === mempoolUrl).length, 3);
+  assert.equal(h.requests.filter(isMempool).length, 3);
   h.run('feed.stop()'); await h.tick(3000);
-  assert.equal(h.requests.filter(url => url === mempoolUrl).length, 3);
+  assert.equal(h.requests.filter(isMempool).length, 3);
 });
 
 test('HTTP and malformed snapshot errors leave block events working and recover cleanly', async () => {
@@ -194,7 +194,7 @@ test('subscribes, validates messages, deduplicates blocks, and forwards tx event
   h.run('globalThis.blocks = []; globalThis.states = []; globalThis.txs = 0; startLiveFeed({ onBlock: b => blocks.push(b), onState: s => states.push(s), onTransaction: () => txs++ });');
   const ws = h.sockets[0]; ws.open();
   assert.deepEqual(ws.sent.map(m => m.params[0]), ['block', 'tx']);
-  assert.equal(ws.url, 'wss://ws.fullnode.alephium.notrustverify.ch/events');
+  assert.equal(ws.url, 'wss://fullnode4.alephium.notrustverify.ch/events');
   for (const value of [null, {}, { method: 'subscription', params: { type: 'Block' } }, notification({ ...block(), chainFrom: 4 })]) ws.message(value);
   ws.onmessage({ data: 'invalid json' });
   assert.equal(h.run('blocks.length'), 0);
@@ -206,6 +206,19 @@ test('subscribes, validates messages, deduplicates blocks, and forwards tx event
   ws.message(txNotification({}));
   assert.equal(h.run('txs'), 1);
   assert.equal(h.run('states.at(-1)'), 'live');
+});
+
+test('each reconnect moves to the next full node, and mempool polling follows the connected node', async () => {
+  const h = harness();
+  start(h); await h.tick(0);
+  assert.equal(h.requests.at(-1), 'https://fullnode4.alephium.notrustverify.ch/mempool/transactions');
+  h.sockets[0].onerror(); await h.tick(2000);
+  assert.equal(h.sockets[1].url, 'wss://ws.fullnode.alephium.notrustverify.ch/events');
+  h.sockets[1].open(); await h.tick(0);
+  assert.equal(h.requests.at(-1), 'https://lb-fullnode-alephium.notrustverify.ch/mempool/transactions');
+  assert.equal(h.run('health.node'), 'lb-fullnode-alephium.notrustverify.ch');
+  h.sockets[1].onclose(); await h.tick(5000);
+  assert.equal(h.sockets[2].url, 'wss://fullnode4.alephium.notrustverify.ch/events', 'wraps back to the first node');
 });
 
 test('retries failed and stalled connections, falls back to demo, and recovers', async () => {
@@ -323,14 +336,14 @@ for (const file of ['index.html', 'map.html']) {
     // Exercise recurring UI/price timers, reconnect, and demo fallback too.
     await h.tick(60000);
     assert.equal(h.requests.filter(url => url.includes('backend.mainnet.alephium.org')).length, 0);
-    assert.ok(h.requests.includes(mempoolUrl));
-    if (file === 'map.html') assert.ok(h.requests.every(url => url === mempoolUrl));
+    assert.ok(h.requests.some(isMempool));
+    if (file === 'map.html') assert.ok(h.requests.every(isMempool));
   });
 
   test(`${file}: forced demo does not connect to the WebSocket`, () => {
     const h = harness('?demo'); h.load(file);
     assert.equal(h.sockets.length, 0);
-    assert.equal(h.requests.filter(url => url === mempoolUrl).length, 0);
+    assert.equal(h.requests.filter(isMempool).length, 0);
     assert.equal(h.elements.get('mode').textContent, '● DEMO (simulated)');
     assert.equal(h.elements.get('sMempool').textContent, '–');
   });

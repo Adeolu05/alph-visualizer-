@@ -3,7 +3,7 @@
   let online = true, current, height = 1;
   const pending = new Map();
   const nativeFetch = window.fetch.bind(window);
-  window.fetch = (url, ...args) => url === 'https://lb-fullnode-alephium.notrustverify.ch/mempool/transactions'
+  window.fetch = (url, ...args) => String(url).endsWith('/mempool/transactions')
     ? Promise.resolve(new Response(JSON.stringify(pending.size ? [{ fromGroup: 1, toGroup: 2, transactions: [...pending.values()] }] : []), { headers: { 'Content-Type': 'application/json' } }))
     : nativeFetch(url, ...args);
   const miner = { unsigned: { txId: 'a'.repeat(64), inputs: [], fixedOutputs: [{ address: 'miner', attoAlphAmount: '500000000000000000' }] }, scriptExecutionOk: true };
