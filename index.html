@@ -167,7 +167,7 @@
   @keyframes tk-bob { 50% { transform:translateY(-1px) } }
   .network-health { position:fixed; left:16px; z-index:3; width:265px; max-width:calc(100% - 32px); background:var(--panel); border:1px solid var(--line); border-radius:8px; font-size:11px; }
   .network-health summary { cursor:pointer; padding:7px 10px; color:#c3c9e8; }
-  .network-health.connected summary { color:#5dffa8; } .network-health.reconnecting summary { color:#ffd25d; }
+  .network-health.connected summary, .network-health.polling summary { color:#5dffa8; } .network-health.reconnecting summary { color:#ffd25d; }
   .network-health .health-body { padding:0 10px 9px; }
   .health-rates { display:flex; gap:18px; padding:4px 0 8px; } .health-rates b { display:block; font-size:18px; color:var(--ink); }
   .health-rates span, .health-note { color:var(--dim); }

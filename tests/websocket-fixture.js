@@ -5,7 +5,9 @@
   const nativeFetch = window.fetch.bind(window);
   window.fetch = (url, ...args) => String(url).endsWith('/mempool/transactions')
     ? Promise.resolve(new Response(JSON.stringify(pending.size ? [{ fromGroup: 1, toGroup: 2, transactions: [...pending.values()] }] : []), { headers: { 'Content-Type': 'application/json' } }))
-    : nativeFetch(url, ...args);
+    : String(url).includes('/blockflow/blocks?')
+      ? Promise.resolve(new Response(JSON.stringify({ blocks: [] }), { headers: { 'Content-Type': 'application/json' } }))
+      : nativeFetch(url, ...args);
   const miner = { unsigned: { txId: 'a'.repeat(64), inputs: [], fixedOutputs: [{ address: 'miner', attoAlphAmount: '500000000000000000' }] }, scriptExecutionOk: true };
   const tx = id => ({ unsigned: { txId: id.repeat(64), inputs: [{ outputRef: { hint: 1 } }], fixedOutputs: [{ hint: 769, address: 'recipient', attoAlphAmount: '2000000000000000000', tokens: [] }] } });
   const send = message => current?.onmessage?.({ data: JSON.stringify(message) });

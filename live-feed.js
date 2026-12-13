@@ -2,10 +2,17 @@
 // Public mainnet full nodes, tried in order: each reconnect moves to the next
 // one, so one node going down does not stop the station. The event stream is
 // the node's /events WebSocket, on the same host unless a node says otherwise.
+// While no WebSocket is open, new blocks are polled from a node's REST API, so
+// the station stays live even when every node refuses the event stream.
 const LIVE_FEED_NODES = [
   liveFeedNode('https://fullnode4.alephium.notrustverify.ch'),
   liveFeedNode('https://lb-fullnode-alephium.notrustverify.ch', 'wss://ws.fullnode.alephium.notrustverify.ch/events'),
 ];
+
+const BLOCK_POLL_MS = 5000;
+// Each poll re-reads this much of the previous window, so blocks that reach the
+// node a little late are not missed. Block hashes deduplicate the overlap.
+const BLOCK_POLL_OVERLAP_MS = 5000;
 
 function liveFeedNode(rest, events = rest.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:') + '/events') {
   return { rest, events, mempool: rest + '/mempool/transactions', host: rest.replace(/^https?:\/\//, '') };
@@ -26,6 +33,8 @@ function startLiveFeed({ onBlock, onTransaction, onState, onHealth = () => {}, o
   let confirmationRequest, confirmationTimeout, nextConfirmationAt = 0;
   let confirmationError = '', recoveredTransactions = 0, confirmationEpoch = 0;
   let nextSweepAt = Date.now() + 60000;
+  let polling = false, pollTimer, pollRequest, pollTimeout, pollEpoch = 0, pollFrom = 0, pollIndex = 0;
+  let pollNode = LIVE_FEED_NODES[0], pollFeed = 'pending';
 
   function rememberMined(id) {
     pendingTransactions.delete(id);
@@ -136,7 +145,9 @@ function startLiveFeed({ onBlock, onTransaction, onState, onHealth = () => {}, o
   function reportHealth() {
     const now = Date.now();
     while (samples.length && samples[0].at <= now - 60000) samples.shift();
-    onHealth({ mode: state, node: node.host, transport, blockFeed, txFeed, reconnects, lastBlockAt, lastTxAt, lastError,
+    // While polling, report the REST feed instead of the WebSocket that keeps retrying.
+    onHealth({ mode: state, node: (polling ? pollNode : node).host, transport: polling ? 'polling' : transport,
+      blockFeed: polling ? pollFeed : blockFeed, txFeed: polling ? 'mempool only' : txFeed, reconnects, lastBlockAt, lastTxAt, lastError,
       mempoolFeed, lastMempoolAt, mempoolCount, mempoolError, confirmationError, recoveredTransactions,
       blocks: samples.length, transactions: samples.reduce((sum, sample) => sum + sample.transactions, 0),
       failedTransactions: samples.reduce((sum, sample) => sum + sample.failed, 0) });
@@ -154,19 +165,22 @@ function startLiveFeed({ onBlock, onTransaction, onState, onHealth = () => {}, o
     reportHealth();
   }
   function establishLive() {
-    attempt = 0;
+    // Only a working WebSocket resets its backoff; polled data must not make it retry faster.
+    if (transport === 'connected') attempt = 0;
     clearTimeout(demoTimer); demoTimer = null;
     setState('live');
   }
   function publishTransaction(tx, route) {
     const id = tx.unsigned.txId;
     if (!route || minedTransactions.has(id)) return;
-    establishLive();
+    // Without the WebSocket, only polled blocks prove the feed is live.
+    if (!polling) establishLive();
     if (pendingTransactions.has(id)) return;
     const record = { tx, route, observedAt: Date.now(), missingSnapshots: 0, nextCheckAt: 0 };
     pendingTransactions.set(id, record);
     confirmationCandidates.set(id, record);
-    onTransaction(tx, route);
+    // Kept for when the feed recovers, so real passengers never mix with demo traffic.
+    if (state !== 'demo') onTransaction(tx, route);
   }
   function stopMempool() {
     mempoolEpoch++;
@@ -177,13 +191,13 @@ function startLiveFeed({ onBlock, onTransaction, onState, onHealth = () => {}, o
     mempoolFeed = 'disconnected';
   }
   async function pollMempool() {
-    if (stopped || transport !== 'connected' || mempoolRequest) return;
+    if (stopped || (transport !== 'connected' && !polling) || mempoolRequest) return;
     const epoch = mempoolEpoch;
     const controller = new AbortController();
     mempoolRequest = controller;
     mempoolTimeout = setTimeout(() => controller.abort(), 8000);
     try {
-      const response = await fetch(node.mempool, { cache: 'no-store', signal: controller.signal });
+      const response = await fetch((polling ? pollNode : node).mempool, { cache: 'no-store', signal: controller.signal });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const snapshot = await response.json();
       if (stopped || epoch !== mempoolEpoch) return;
@@ -230,7 +244,8 @@ function startLiveFeed({ onBlock, onTransaction, onState, onHealth = () => {}, o
   }
   function detach() {
     clearTimeout(watchdog);
-    stopMempool();
+    // The mempool poller keeps running for the REST fallback.
+    if (!polling) stopMempool();
     if (!socket) return;
     socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
     socket.close();
@@ -247,11 +262,79 @@ function startLiveFeed({ onBlock, onTransaction, onState, onHealth = () => {}, o
     // Try the next node; a dead upstream on one host should not stall the feed.
     nodeIndex = (nodeIndex + 1) % LIVE_FEED_NODES.length;
     clearTimeout(retryTimer);
-    if (state !== 'demo') setState('retry');
-    if (!demoTimer) demoTimer = setTimeout(() => { demoTimer = null; setState('demo'); }, 15000);
+    startPolling();
+    // Polled blocks keep the station live; only a stalled feed falls back to demo.
+    if (!(state === 'live' && Date.now() - lastBlockAt < 30000)) stall();
     const delay = Math.min(30000, 1000 * 2 ** Math.min(attempt++, 5)) + Math.random() * 500;
     retryTimer = setTimeout(connect, delay);
     reportHealth();
+  }
+  function stall() {
+    if (state !== 'demo') setState('retry');
+    if (!demoTimer) demoTimer = setTimeout(() => { demoTimer = null; setState('demo'); }, 15000);
+  }
+  function receiveBlock(block) {
+    blockFeed = 'active'; lastBlockAt = Date.now();
+    if (txFeed !== 'error') lastError = '';
+    if (seen.has(block.hash)) { establishLive(); reportHealth(); return; }
+    seen.add(block.hash);
+    block.transactions.forEach(tx => rememberMined(tx.unsigned.txId));
+    establishLive();
+    if (seen.size > 2000) for (const hash of [...seen].slice(0, 1500)) seen.delete(hash);
+    samples.push({ at: Date.now(), transactions: Math.max(0, block.transactions.length - 1),
+      failed: block.transactions.filter(tx => tx.scriptExecutionOk === false).length });
+    reportHealth();
+    onBlock({ ...block, txNumber: block.transactions.length });
+  }
+  function startPolling() {
+    if (polling || stopped) return;
+    polling = true; pollFeed = 'pending';
+    pollNode = LIVE_FEED_NODES[pollIndex];
+    pollFrom = Date.now() - BLOCK_POLL_OVERLAP_MS;
+    startMempool();
+    void pollBlocks();
+    pollTimer = setInterval(() => { void pollBlocks(); }, BLOCK_POLL_MS);
+  }
+  function stopPolling() {
+    if (!polling) return;
+    pollEpoch++;
+    polling = false;
+    clearInterval(pollTimer); clearTimeout(pollTimeout);
+    pollRequest?.abort();
+    pollRequest = null;
+    stopMempool();
+  }
+  async function pollBlocks() {
+    if (stopped || !polling || pollRequest) return;
+    const epoch = pollEpoch, controller = new AbortController(), to = Date.now();
+    pollRequest = controller;
+    pollTimeout = setTimeout(() => controller.abort(), 8000);
+    try {
+      const response = await fetch(`${pollNode.rest}/blockflow/blocks?fromTs=${pollFrom}&toTs=${to}`,
+        { cache: 'no-store', signal: controller.signal });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.json();
+      if (stopped || epoch !== pollEpoch) return;
+      // Official API: BlocksPerTimeStampRange, one array of blocks per chain.
+      if (!Array.isArray(data?.blocks) || !data.blocks.every(Array.isArray)) throw new Error('Invalid blocks response');
+      pollFrom = to - BLOCK_POLL_OVERLAP_MS;
+      pollFeed = 'active';
+      data.blocks.flat().filter(validStreamBlock).sort((a, b) => a.timestamp - b.timestamp).forEach(receiveBlock);
+    } catch (error) {
+      if (stopped || epoch !== pollEpoch) return;
+      pollFeed = 'error';
+      lastError = controller.signal.aborted ? 'Block request timed out' : `Blocks: ${error.message}`;
+      // Use the next node's REST API on the next tick.
+      pollIndex = (pollIndex + 1) % LIVE_FEED_NODES.length;
+      pollNode = LIVE_FEED_NODES[pollIndex];
+    } finally {
+      if (epoch === pollEpoch) {
+        clearTimeout(pollTimeout);
+        pollRequest = null;
+        if (state === 'live' && Date.now() - lastBlockAt > 30000) stall();
+        reportHealth();
+      }
+    }
   }
   function armWatchdog(ms) {
     clearTimeout(watchdog);
@@ -269,6 +352,7 @@ function startLiveFeed({ onBlock, onTransaction, onState, onHealth = () => {}, o
     armWatchdog(10000);
     socket.onopen = () => {
       transport = 'connected';
+      stopPolling();
       socket.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'subscribe', params: ['block'] }));
       socket.send(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'subscribe', params: ['tx'] }));
       for (const record of confirmationCandidates.values()) record.recheck = true;
@@ -302,22 +386,9 @@ function startLiveFeed({ onBlock, onTransaction, onState, onHealth = () => {}, o
       }
       const block = message.method === 'block_notify' ? params
         : message.method === 'subscription' && params?.type === 'Block' ? params.result?.block : null;
-      if (!block || !/^[0-9a-f]{64}$/i.test(block.hash) || !Array.isArray(block.transactions)
-        || !block.transactions.length || !block.transactions.every(validStreamTransaction)
-        || !Number.isInteger(block.height) || !Number.isFinite(block.timestamp)
-        || ![block.chainFrom, block.chainTo].every(g => Number.isInteger(g) && g >= 0 && g < 4)) return;
+      if (!validStreamBlock(block)) return;
       armWatchdog(30000);
-      blockFeed = 'active'; lastBlockAt = Date.now();
-      if (txFeed !== 'error') lastError = '';
-      if (seen.has(block.hash)) { establishLive(); reportHealth(); return; }
-      seen.add(block.hash);
-      block.transactions.forEach(tx => rememberMined(tx.unsigned.txId));
-      establishLive();
-      if (seen.size > 2000) for (const hash of [...seen].slice(0, 1500)) seen.delete(hash);
-      samples.push({ at: Date.now(), transactions: Math.max(0, block.transactions.length - 1),
-        failed: block.transactions.filter(tx => tx.scriptExecutionOk === false).length });
-      reportHealth();
-      onBlock({ ...block, txNumber: block.transactions.length });
+      receiveBlock(block);
     };
     socket.onerror = () => { lastError = 'Connection failed'; retry(); };
     socket.onclose = () => { lastError = 'Connection closed'; retry(); };
@@ -327,6 +398,7 @@ function startLiveFeed({ onBlock, onTransaction, onState, onHealth = () => {}, o
     clearInterval(healthTimer);
     transport = 'disconnected';
     clearTimeout(retryTimer); clearTimeout(demoTimer); demoTimer = null;
+    stopPolling();
     detach();
     stopConfirmation();
   }
@@ -345,6 +417,13 @@ function startLiveFeed({ onBlock, onTransaction, onState, onHealth = () => {}, o
   demoTimer = setTimeout(() => { demoTimer = null; setState('demo'); }, 15000);
   connect();
   return { stop, checkTransaction };
+}
+
+function validStreamBlock(block) {
+  return !!block && /^[0-9a-f]{64}$/i.test(block.hash) && Array.isArray(block.transactions)
+    && block.transactions.length > 0 && block.transactions.every(validStreamTransaction)
+    && Number.isInteger(block.height) && Number.isFinite(block.timestamp)
+    && [block.chainFrom, block.chainTo].every(g => Number.isInteger(g) && g >= 0 && g < 4);
 }
 
 function validStreamTransaction(tx) {

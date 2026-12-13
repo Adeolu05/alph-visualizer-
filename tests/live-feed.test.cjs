@@ -11,6 +11,7 @@ function harness(search = '') {
   const fetches = [];
   let fetchExplorer = async () => ({ ok: false, status: 404 });
   let fetchMempool = async () => ({ ok: true, json: async () => [] });
+  let fetchBlocks = async () => { throw new Error('Node unavailable'); };
   const context = vm.createContext({
     console, URLSearchParams, AbortSignal, AbortController, innerWidth: 1200, innerHeight: 800, devicePixelRatio: 1,
     location: { search }, performance: { now: () => now },
@@ -31,6 +32,7 @@ function harness(search = '') {
     async fetch(url, options) {
       requests.push(url); fetches.push({ url, options });
       if (isMempool(url)) return fetchMempool(options);
+      if (isBlockPoll(url)) return fetchBlocks(url, options);
       if (url.startsWith('https://backend.mainnet.alephium.org/transactions/')) return fetchExplorer(url, options);
       throw new Error('Explorer unavailable');
     },
@@ -61,6 +63,7 @@ function harness(search = '') {
   return { context, sockets, requests, fetches, elements, tick, listeners,
     setExplorer(handler) { fetchExplorer = handler; },
     setMempool(handler) { fetchMempool = handler; },
+    setBlocks(handler) { fetchBlocks = handler; },
     run(code) { return vm.runInContext(code, context); },
     load(file) {
       const html = fs.readFileSync(path.join(root, file), 'utf8');
@@ -82,6 +85,7 @@ function pendingTx(n = 11) {
 const txNotification = tx => ({ method: 'subscription', params: { type: 'Tx', result: tx } });
 const notification = b => ({ method: 'subscription', params: { type: 'Block', result: { block: b } } });
 const isMempool = url => url.endsWith('/mempool/transactions');
+const isBlockPoll = url => url.includes('/blockflow/blocks?');
 const snapshot = (tx = pendingTx(), fromGroup = 1, toGroup = 2) => [{ fromGroup, toGroup, transactions: [tx] }];
 const response = data => ({ ok: true, json: async () => data });
 function start(h) {
@@ -142,23 +146,26 @@ test('slow polls never overlap, time out, and recover on the next tick', async (
 test('disconnect and pagehide abort polls; reconnect and bfcache restoration fetch fresh snapshots', async () => {
   const h = harness(); let resolve;
   h.setMempool(() => new Promise(done => { resolve = done; }));
-  start(h); h.sockets[0].onclose();
+  start(h); const first = resolve; h.sockets[0].onclose();
   assert.equal(h.fetches[0].options.signal.aborted, true);
-  resolve(response(snapshot())); await h.tick(0);
+  first(response(snapshot())); await h.tick(0);
   assert.equal(h.run('txs.length'), 0, 'responses from an old connection are ignored');
+  resolve(response([])); h.setMempool(async () => response(snapshot()));
   await h.tick(1500);
-  assert.equal(h.requests.filter(isMempool).length, 1, 'no polling while disconnected');
-  h.setMempool(async () => response(snapshot()));
+  assert.ok(h.requests.some(isBlockPoll), 'blocks are polled while disconnected');
+  assert.equal(h.run('txs.length'), 1, 'the REST fallback keeps taking mempool snapshots');
   h.sockets.at(-1).open(); await h.tick(0);
-  assert.equal(h.requests.filter(isMempool).length, 2);
-  assert.equal(h.run('txs.length'), 1);
-  h.listeners.pagehide[0](); await h.tick(3000);
-  assert.equal(h.requests.filter(isMempool).length, 2);
+  const polls = h.requests.filter(isBlockPoll).length, snapshots = h.requests.filter(isMempool).length;
+  await h.tick(6000);
+  assert.equal(h.requests.filter(isBlockPoll).length, polls, 'an open WebSocket stops block polling');
+  assert.ok(h.requests.filter(isMempool).length > snapshots);
+  h.listeners.pagehide[0](); const hidden = h.requests.length; await h.tick(3000);
+  assert.equal(h.requests.length, hidden);
   h.listeners.pageshow[0]({ persisted: true });
   h.sockets.at(-1).open(); await h.tick(0);
-  assert.equal(h.requests.filter(isMempool).length, 3);
+  assert.equal(h.requests.length, hidden + 1);
   h.run('feed.stop()'); await h.tick(3000);
-  assert.equal(h.requests.filter(isMempool).length, 3);
+  assert.equal(h.requests.length, hidden + 1);
 });
 
 test('HTTP and malformed snapshot errors leave block events working and recover cleanly', async () => {
@@ -221,6 +228,46 @@ test('each reconnect moves to the next full node, and mempool polling follows th
   assert.equal(h.sockets[2].url, 'wss://fullnode4.alephium.notrustverify.ch/events', 'wraps back to the first node');
 });
 
+test('without a WebSocket, polled REST blocks keep the station live and stop once a socket opens', async () => {
+  const h = harness(); let window;
+  h.setBlocks(async url => {
+    window = url;
+    return response({ blocks: [[block(2)], [block(1), { ...block(3), hash: 'bad' }], []] });
+  });
+  h.run('globalThis.states = [];');
+  start(h); h.run('feed.stop()');
+  h.run('globalThis.feed = startLiveFeed({ onBlock: b => blocks.push(b), onTransaction() {}, onState: s => states.push(s), onHealth: v => { health = v; } });');
+  h.sockets.at(-1).onerror(); await h.tick(0);
+  assert.match(window, /^https:\/\/fullnode4\.alephium\.notrustverify\.ch\/blockflow\/blocks\?fromTs=\d+&toTs=\d+$/);
+  assert.equal(h.run('blocks.length'), 2, 'invalid blocks are dropped');
+  assert.equal(h.run('blocks[0].height'), 2);
+  assert.equal(h.run('states.at(-1)'), 'live');
+  assert.equal(h.run('health.transport'), 'polling');
+  assert.equal(h.run('health.blockFeed'), 'active');
+  await h.tick(5000);
+  assert.equal(h.requests.filter(isBlockPoll).length, 2);
+  assert.equal(h.run('blocks.length'), 2, 'overlapping windows do not repeat blocks');
+  assert.equal(h.run('states.at(-1)'), 'live', 'WebSocket retries do not leave live while blocks arrive');
+  const ws = h.sockets.at(-1); ws.open();
+  const polls = h.requests.filter(isBlockPoll).length;
+  await h.tick(10000);
+  assert.equal(h.requests.filter(isBlockPoll).length, polls);
+  assert.equal(h.run('health.transport'), 'connected');
+});
+
+test('block polling moves to the next node on errors and falls back to demo when nothing arrives', async () => {
+  const h = harness();
+  h.run('globalThis.states = []; startLiveFeed({ onBlock() {}, onTransaction() {}, onState: s => states.push(s), onHealth: v => { globalThis.health = v; } });');
+  h.sockets[0].onerror(); await h.tick(5000);
+  const polls = h.requests.filter(isBlockPoll);
+  assert.ok(polls[0].startsWith('https://fullnode4.alephium.notrustverify.ch/'));
+  assert.ok(polls[1].startsWith('https://lb-fullnode-alephium.notrustverify.ch/'));
+  assert.equal(h.run('health.blockFeed'), 'error');
+  assert.equal(h.run('health.lastError'), 'Blocks: Node unavailable');
+  await h.tick(15000);
+  assert.equal(h.run('states.at(-1)'), 'demo');
+});
+
 test('retries failed and stalled connections, falls back to demo, and recovers', async () => {
   const h = harness();
   h.run('globalThis.states = []; startLiveFeed({ onBlock() {}, onTransaction() {}, onState: s => states.push(s) });');
@@ -273,7 +320,7 @@ test('health reports subscription failures, rolling real traffic, and reconnects
   assert.equal(h.run('health.transactions'), 1);
   assert.equal(h.run('health.lastBlockAt'), 100000);
   ws.onclose();
-  assert.equal(h.run('health.transport'), 'reconnecting');
+  assert.equal(h.run('health.transport'), 'polling', 'blocks come from REST while the WebSocket reconnects');
   assert.equal(h.run('health.reconnects'), 1);
   await h.tick(60000);
   assert.equal(h.run('health.blocks'), 0);
@@ -337,7 +384,7 @@ for (const file of ['index.html', 'map.html']) {
     await h.tick(60000);
     assert.equal(h.requests.filter(url => url.includes('backend.mainnet.alephium.org')).length, 0);
     assert.ok(h.requests.some(isMempool));
-    if (file === 'map.html') assert.ok(h.requests.every(isMempool));
+    if (file === 'map.html') assert.ok(h.requests.every(url => isMempool(url) || isBlockPoll(url)));
   });
 
   test(`${file}: forced demo does not connect to the WebSocket`, () => {
